@@ -32,6 +32,12 @@ from core.autotile import (
     update_region_and_borders,
     update_region_autotiles,
 )
+from core.flood_fill import (
+    FloodFillResult,
+    find_connected_region,
+    flood_fill_layer,
+    tiles_match,
+)
 from core.hex_math import (
     DEFAULT_ISO_Y_SCALE,
     HEX_DIRECTIONS,
@@ -100,6 +106,7 @@ __all__ = [
     "DEFAULT_LAYERS",
     "DEFAULT_TILE_HEIGHT",
     "DEFAULT_TILE_WIDTH",
+    "FloodFillResult",
     "HEX_DIRECTIONS",
     "HexMap",
     "LayerTilesCommand",
@@ -127,6 +134,8 @@ __all__ = [
     "create_default_layers",
     "cube_round",
     "extract_tile_rgba",
+    "find_connected_region",
+    "flood_fill_layer",
     "hex_corners",
     "hex_distance",
     "hex_neighbors",
@@ -142,6 +151,7 @@ __all__ = [
     "scan_asset_catalog",
     "slice_spritesheet",
     "tiles_connect",
+    "tiles_match",
     "update_cell_and_neighbors",
     "update_local_autotiles",
     "update_region_and_borders",

@@ -19,11 +19,12 @@ from PySide6.QtWidgets import (
 )
 
 from core.autotile import is_autotile, update_cell_and_neighbors
+from core.flood_fill import flood_fill_layer
 from core.history import UndoRedoStack
 from core.map_model import HexMap, MapLayer, PlacedTile
 from editor.canvas import HexMapCanvas
 
-ToolType = Literal["brush", "eraser", "eyedropper"]
+ToolType = Literal["brush", "eraser", "eyedropper", "bucket"]
 
 
 def _default_tile_template() -> PlacedTile:
@@ -130,6 +131,16 @@ class EditorMainWindow(QMainWindow):
         self.tool_action_group.addAction(self.eyedropper_action)
         self.toolbar.addAction(self.eyedropper_action)
 
+        self.bucket_action = QAction("Balde (F)", self)
+        self.bucket_action.setObjectName("bucket_action")
+        self.bucket_action.setToolTip("Balde / Flood Fill (F)")
+        self.bucket_action.setCheckable(True)
+        self.bucket_action.setShortcut(QKeySequence("F"))
+        self.bucket_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.bucket_action.triggered.connect(lambda: self.set_active_tool("bucket"))
+        self.tool_action_group.addAction(self.bucket_action)
+        self.toolbar.addAction(self.bucket_action)
+
         self.toolbar.addSeparator()
 
         self.undo_action = QAction("Desfazer (Ctrl+Z)", self)
@@ -208,7 +219,7 @@ class EditorMainWindow(QMainWindow):
 
     def set_active_tool(self, tool: ToolType) -> None:
         """Seleciona a ferramenta ativa e sincroniza os botões da toolbar."""
-        if tool not in ("brush", "eraser", "eyedropper"):
+        if tool not in ("brush", "eraser", "eyedropper", "bucket"):
             raise ValueError(f"Ferramenta inválida: {tool!r}.")
         self._cancel_active_stroke()
         self._active_tool = tool
@@ -216,6 +227,7 @@ class EditorMainWindow(QMainWindow):
             "brush": self.brush_action,
             "eraser": self.eraser_action,
             "eyedropper": self.eyedropper_action,
+            "bucket": self.bucket_action,
         }
         target_action = action_map[tool]
         if not target_action.isChecked():
@@ -320,6 +332,20 @@ class EditorMainWindow(QMainWindow):
         if layer is None:
             return
 
+        if self._active_tool == "bucket":
+            result = flood_fill_layer(
+                self._map_data,
+                layer,
+                q,
+                r,
+                self._active_tile_template,
+                history=self.history,
+            )
+            if result.changed:
+                self._sync_history_actions()
+                self.canvas.update()
+            return
+
         label = "Pintar tiles" if self._active_tool == "brush" else "Apagar tiles"
         self.history.begin_transaction(label, layer=layer)
         self._is_stroking = True
@@ -371,6 +397,10 @@ class EditorMainWindow(QMainWindow):
                 return
             if key == Qt.Key.Key_I:
                 self.set_active_tool("eyedropper")
+                event.accept()
+                return
+            if key == Qt.Key.Key_F:
+                self.set_active_tool("bucket")
                 event.accept()
                 return
         elif mods == Qt.KeyboardModifier.ControlModifier:

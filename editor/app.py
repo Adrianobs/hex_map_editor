@@ -28,6 +28,7 @@ from core.history import UndoRedoStack
 from core.map_model import HexMap, MapLayer, PlacedTile
 from core.project_model import Project
 from core.transform import apply_tile_transform, reset_tile_transform
+from editor.asset_generator_dialog import AssetGeneratorDialog
 from editor.asset_palette import AssetPaletteWidget
 from editor.canvas import HexMapCanvas
 from editor.layers_panel import LayersPanel
@@ -152,6 +153,10 @@ class EditorMainWindow(QMainWindow):
         self._is_transforming: bool = False
         self._assets_root: Path = Path.cwd()
         self._asset_catalog: AssetCatalog = scan_asset_catalog(self._assets_root)
+        self.asset_generator_dialog: AssetGeneratorDialog | None = None
+
+        self.assets_menu = self.menuBar().addMenu("Assets")
+        self.assets_menu.setObjectName("assets_menu")
 
         self.toolbar = QToolBar("Ferramentas", self)
         self.toolbar.setObjectName("main_toolbar")
@@ -318,6 +323,17 @@ class EditorMainWindow(QMainWindow):
         self.canvas.grid_visibility_changed.connect(self.toggle_grid_action.setChecked)
         self.toolbar.addAction(self.toggle_grid_action)
 
+        self.toolbar.addSeparator()
+
+        self.asset_generator_action = QAction("Gerar Asset...", self)
+        self.asset_generator_action.setObjectName("asset_generator_action")
+        self.asset_generator_action.setToolTip(
+            "Abrir Gerador de Assets (Tiles e Autotiles Multi-Tema)"
+        )
+        self.asset_generator_action.triggered.connect(self.open_asset_generator_dialog)
+        self.toolbar.addAction(self.asset_generator_action)
+        self.assets_menu.addAction(self.asset_generator_action)
+
         self.canvas.hex_pressed.connect(self._on_canvas_hex_pressed)
         self.canvas.hex_moved.connect(self._on_canvas_hex_moved)
         self.canvas.hex_released.connect(self._on_canvas_hex_released)
@@ -392,6 +408,8 @@ class EditorMainWindow(QMainWindow):
     def set_assets_root(self, root: Path | str) -> AssetCatalog:
         """Define o diretório raiz de assets e recarrega o catálogo global."""
         self._assets_root = Path(root)
+        if self.asset_generator_dialog is not None:
+            self.asset_generator_dialog.set_assets_root(self._assets_root)
         return self.reload_asset_catalog()
 
     def set_asset_catalog(self, catalog: AssetCatalog) -> None:
@@ -404,6 +422,32 @@ class EditorMainWindow(QMainWindow):
         catalog = scan_asset_catalog(self._assets_root)
         self.set_asset_catalog(catalog)
         return catalog
+
+    def open_asset_generator_dialog(self) -> AssetGeneratorDialog:
+        """Abre o diálogo do Gerador de Assets conectado ao catálogo atual."""
+        if self.asset_generator_dialog is None:
+            self.asset_generator_dialog = AssetGeneratorDialog(
+                self._assets_root,
+                self,
+            )
+            self.asset_generator_dialog.asset_generated.connect(
+                self._on_asset_generated
+            )
+        else:
+            self.asset_generator_dialog.set_assets_root(self._assets_root)
+        self.asset_generator_dialog.show()
+        self.asset_generator_dialog.raise_()
+        self.asset_generator_dialog.activateWindow()
+        return self.asset_generator_dialog
+
+    def _on_asset_generated(self, asset_kind: str, path_str: str) -> None:
+        self.reload_asset_catalog()
+        self.asset_palette.refresh()
+        tab_index = 0 if asset_kind == "autotile" else 1
+        self.asset_palette.tab_widget.setCurrentIndex(tab_index)
+        file_name = Path(path_str).name
+        kind = "autotile" if asset_kind == "autotile" else "tile"
+        self.asset_palette.select_asset(kind, file_name, 0, emit_signal=False)
 
     def set_map(self, map_data: HexMap) -> None:
         """Define o mapa ativo, limpa o histórico e sincroniza o canvas e painéis."""

@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hex-map-editor.local/schemas/project.schema.json",
+  "title": "Hex Map Editor Project",
+  "description": "Esquema JSON Draft 2020-12 para o arquivo project.json com árvore hierárquica de mapas estilo RPG Maker.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "name",
+    "maps"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "maps": {
+      "type": "array",
+      "description": "Lista raiz de nós da árvore hierárquica de mapas.",
+      "items": {
+        "$ref": "#/$defs/map_node"
+      }
+    }
+  },
+  "$defs": {
+    "map_node": {
+      "type": "object",
+      "required": ["id", "name", "file", "parent_id", "children", "order"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Identificador único do mapa no projeto."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Nome exibido na árvore de mapas."
+        },
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caminho relativo para o arquivo JSON do mapa dentro de maps/."
+        },
+        "parent_id": {
+          "type": ["string", "null"],
+          "description": "ID do mapa-pai na hierarquia ou null para mapas raiz."
+        },
+        "children": {
+          "type": "array",
+          "description": "IDs ou nós filhos aninhados sob este mapa.",
+          "items": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "$ref": "#/$defs/map_node" }
+            ]
+          }
+        },
+        "order": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Ordem de exibição entre mapas irmãos."
+        }
+      }
+    }
+  }
+}

@@ -121,6 +121,44 @@
           "minimum": 0,
           "maximum": 63,
           "description": "Bitmask de 6 vizinhos diretos para terrenos de autotile."
+        },
+        "scale": {
+          "type": "number",
+          "minimum": 0.25,
+          "maximum": 4.0,
+          "default": 1.0,
+          "description": "Escala individual do elemento (ex.: > 1.0 para montanhas ou castelos ultrapassarem o tile)."
+        },
+        "offset_x": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Deslocamento horizontal fino em pixels da instância."
+        },
+        "offset_y": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Deslocamento vertical fino em pixels da instância."
+        },
+        "anchor": {
+          "type": "string",
+          "enum": ["center", "bottom_center"],
+          "default": "center",
+          "description": "Âncora de posicionamento: 'center' para chão e 'bottom_center' para objetos."
+        },
+        "asset_kind": {
+          "type": "string",
+          "enum": ["autotile", "tile"],
+          "description": "Tipo do asset de origem ('autotile' ou 'tile')."
+        },
+        "asset_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Nome do arquivo global em assets/autotiles/ ou assets/tiles/."
+        },
+        "tile_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Índice do recorte em spritesheet/tileset de altura infinita (esquerda→direita, cima→baixo)."
         }
       }
     },

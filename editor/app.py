@@ -4,27 +4,90 @@ from __future__ import annotations
 
 import sys
 from dataclasses import replace
+from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QAction, QActionGroup, QKeyEvent, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QKeyEvent, QKeySequence, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
     QDockWidget,
-    QLabel,
     QMainWindow,
+    QSplitter,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from core.asset_catalog import AssetCatalog, TileSlice, scan_asset_catalog
 from core.autotile import is_autotile, update_cell_and_neighbors
 from core.flood_fill import flood_fill_layer
 from core.history import UndoRedoStack
 from core.map_model import HexMap, MapLayer, PlacedTile
+from core.project_model import Project
+from core.transform import apply_tile_transform, reset_tile_transform
+from editor.asset_palette import AssetPaletteWidget
 from editor.canvas import HexMapCanvas
+from editor.layers_panel import LayersPanel
+from editor.map_tree_panel import MapTreePanel
+from editor.minimap import MinimapWidget, compute_pan_for_world_center
+from editor.transform_inspector import ElementTransformInspector
 
-ToolType = Literal["brush", "eraser", "eyedropper", "bucket"]
+ToolType = Literal["brush", "eraser", "eyedropper", "bucket", "select"]
+
+
+class CollapsibleSection(QWidget):
+    """Seção colapsável com cabeçalho clicável para a barra lateral esquerda."""
+
+    toggled = Signal(bool)
+
+    def __init__(
+        self,
+        title: str,
+        content: QWidget,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName(f"section_{title.lower()}")
+        self.content_widget = content
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+
+        self.header_button = QToolButton(self)
+        self.header_button.setObjectName(f"section_toggle_{title.lower()}")
+        self.header_button.setText(title)
+        self.header_button.setCheckable(True)
+        self.header_button.setChecked(True)
+        self.header_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.header_button.setArrowType(Qt.ArrowType.DownArrow)
+        self.header_button.setSizePolicy(
+            self.header_button.sizePolicy().horizontalPolicy(),
+            self.header_button.sizePolicy().verticalPolicy(),
+        )
+        self.header_button.toggled.connect(self._on_toggled)
+        layout.addWidget(self.header_button)
+
+        content.setParent(self)
+        layout.addWidget(content, 1)
+
+    @property
+    def is_expanded(self) -> bool:
+        return self.header_button.isChecked()
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.header_button.setChecked(bool(expanded))
+
+    def _on_toggled(self, expanded: bool) -> None:
+        self.header_button.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        self.content_widget.setVisible(expanded)
+        self.toggled.emit(expanded)
 
 
 def _default_tile_template() -> PlacedTile:
@@ -62,18 +125,30 @@ class EditorMainWindow(QMainWindow):
     active_tool_changed = Signal(str)
     active_tile_changed = Signal(object)
     history_changed = Signal(bool, bool)
+    selected_element_changed = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("hex_map_editor")
         self.resize(1280, 720)
 
-        self._map_data: HexMap = HexMap.create_default()
+        self._map_data: HexMap = HexMap.create_default(name="Mapa 001")
+        self.project: Project = Project.create_default(
+            "Novo Projeto",
+            initial_map_name="Mapa 001",
+            initial_map_id="map_001",
+        )
+        self._active_map_id: str = "map_001"
+        self._maps_by_id: dict[str, HexMap] = {self._active_map_id: self._map_data}
         self.history: UndoRedoStack = UndoRedoStack(self._map_data)
         self._active_tool: ToolType = "brush"
         self._active_layer_id: str = "ground"
         self._active_tile_template: PlacedTile = _default_tile_template()
         self._is_stroking: bool = False
+        self._selected_element: tuple[str, tuple[int, int]] | None = None
+        self._is_transforming: bool = False
+        self._assets_root: Path = Path.cwd()
+        self._asset_catalog: AssetCatalog = scan_asset_catalog(self._assets_root)
 
         self.toolbar = QToolBar("Ferramentas", self)
         self.toolbar.setObjectName("main_toolbar")
@@ -82,12 +157,52 @@ class EditorMainWindow(QMainWindow):
         self.sidebar_dock = QDockWidget("Painel Lateral", self)
         self.sidebar_dock.setObjectName("sidebar_dock")
         self.sidebar_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.sidebar_dock.setMinimumWidth(140)
         sidebar_content = QWidget(self.sidebar_dock)
         sidebar_layout = QVBoxLayout(sidebar_content)
-        sidebar_layout.addWidget(QLabel("Paleta Unificada (em breve)"))
-        sidebar_layout.addWidget(QLabel("Camadas (em breve)"))
-        sidebar_layout.addWidget(QLabel("Minimapa (em breve)"))
-        sidebar_layout.addStretch(1)
+        sidebar_layout.setContentsMargins(4, 4, 4, 4)
+        sidebar_layout.setSpacing(4)
+
+        self.sidebar_splitter = QSplitter(Qt.Orientation.Vertical, sidebar_content)
+        self.sidebar_splitter.setObjectName("sidebar_splitter")
+        self.sidebar_splitter.setChildrenCollapsible(False)
+
+        self.asset_palette = AssetPaletteWidget(sidebar_content)
+        self.palette_panel = self.asset_palette
+        self.asset_palette.set_catalog(self._asset_catalog)
+        self.palette_section = CollapsibleSection(
+            "Paleta", self.asset_palette, self.sidebar_splitter
+        )
+        self.sidebar_splitter.addWidget(self.palette_section)
+
+        self.layers_panel = LayersPanel(sidebar_content)
+        self.layers_panel.set_map(self._map_data, active_layer_id=self._active_layer_id)
+        self.layers_section = CollapsibleSection(
+            "Camadas", self.layers_panel, self.sidebar_splitter
+        )
+        self.sidebar_splitter.addWidget(self.layers_section)
+
+        self.map_tree_panel = MapTreePanel(sidebar_content)
+        self.map_tree_panel.set_project(
+            self.project, active_map_id=self._active_map_id
+        )
+        self.map_tree_section = CollapsibleSection(
+            "Mapas", self.map_tree_panel, self.sidebar_splitter
+        )
+        self.sidebar_splitter.addWidget(self.map_tree_section)
+
+        self.minimap_widget = MinimapWidget(sidebar_content)
+        self.minimap = self.minimap_widget
+        self.minimap_widget.set_map(self._map_data)
+        self.minimap_section = CollapsibleSection(
+            "Minimapa", self.minimap_widget, self.sidebar_splitter
+        )
+        self.sidebar_splitter.addWidget(self.minimap_section)
+        self.sidebar_splitter.setSizes([210, 170, 150, 140])
+
+        sidebar_layout.addWidget(self.sidebar_splitter, 1)
+        self.transform_inspector = ElementTransformInspector(sidebar_content)
+        sidebar_layout.addWidget(self.transform_inspector)
         self.sidebar_dock.setWidget(sidebar_content)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.sidebar_dock)
 
@@ -141,6 +256,16 @@ class EditorMainWindow(QMainWindow):
         self.tool_action_group.addAction(self.bucket_action)
         self.toolbar.addAction(self.bucket_action)
 
+        self.select_action = QAction("Selecionar (V)", self)
+        self.select_action.setObjectName("select_action")
+        self.select_action.setToolTip("Selecionar / Transformar elemento (V)")
+        self.select_action.setCheckable(True)
+        self.select_action.setShortcut(QKeySequence("V"))
+        self.select_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.select_action.triggered.connect(lambda: self.set_active_tool("select"))
+        self.tool_action_group.addAction(self.select_action)
+        self.toolbar.addAction(self.select_action)
+
         self.toolbar.addSeparator()
 
         self.undo_action = QAction("Desfazer (Ctrl+Z)", self)
@@ -177,10 +302,49 @@ class EditorMainWindow(QMainWindow):
         self.canvas.hex_released.connect(self._on_canvas_hex_released)
         self.canvas.alt_hex_pressed.connect(self.pick_tile_at)
         self.canvas.focus_lost.connect(self._on_canvas_focus_lost)
+        self.canvas.camera_changed.connect(self._sync_minimap_viewport)
+
+        self.asset_palette.asset_selected.connect(self._on_palette_asset_selected)
+        self.asset_palette.reload_requested.connect(self.reload_asset_catalog)
+
+        self.layers_panel.active_layer_changed.connect(self.set_active_layer)
+        self.layers_panel.layers_changed.connect(self._on_layers_changed)
+        self.layers_panel.layer_visibility_changed.connect(
+            self._on_layers_changed
+        )
+        self.layers_panel.layer_lock_changed.connect(self._on_layers_changed)
+        self.layers_panel.layer_opacity_changed.connect(self._on_layers_changed)
+
+        self.map_tree_panel.map_created.connect(self._on_map_created)
+        self.map_tree_panel.map_duplicated.connect(self._on_map_duplicated)
+        self.map_tree_panel.map_removed.connect(self._on_map_removed)
+        self.map_tree_panel.map_selected.connect(self.select_map)
+
+        self.minimap_widget.world_center_requested.connect(
+            self._on_minimap_world_center_requested
+        )
+
+        self.transform_inspector.transform_interaction_started.connect(
+            self._on_transform_interaction_started
+        )
+        self.transform_inspector.transform_preview_requested.connect(
+            self._on_transform_preview_requested
+        )
+        self.transform_inspector.transform_commit_requested.connect(
+            self._on_transform_commit_requested
+        )
+        self.transform_inspector.reset_requested.connect(
+            self._on_transform_reset_requested
+        )
+        self._sync_minimap_viewport()
 
     @property
     def map_data(self) -> HexMap:
         return self._map_data
+
+    @property
+    def active_map_id(self) -> str:
+        return self._active_map_id
 
     @property
     def active_tool(self) -> ToolType:
@@ -194,23 +358,67 @@ class EditorMainWindow(QMainWindow):
     def active_tile_template(self) -> PlacedTile:
         return replace(self._active_tile_template)
 
+    @property
+    def selected_element(self) -> tuple[str, tuple[int, int]] | None:
+        return self._selected_element
+
+    @property
+    def asset_catalog(self) -> AssetCatalog:
+        return self._asset_catalog
+
+    def set_assets_root(self, root: Path | str) -> AssetCatalog:
+        """Define o diretório raiz de assets e recarrega o catálogo global."""
+        self._assets_root = Path(root)
+        return self.reload_asset_catalog()
+
+    def set_asset_catalog(self, catalog: AssetCatalog) -> None:
+        """Atualiza o catálogo global exibido na paleta lateral."""
+        self._asset_catalog = catalog
+        self.asset_palette.set_catalog(catalog)
+
+    def reload_asset_catalog(self) -> AssetCatalog:
+        """Reexecuta a varredura de ``assets/`` e atualiza a paleta."""
+        catalog = scan_asset_catalog(self._assets_root)
+        self.set_asset_catalog(catalog)
+        return catalog
+
     def set_map(self, map_data: HexMap) -> None:
-        """Define o mapa ativo, limpa o histórico e sincroniza o canvas."""
+        """Define o mapa ativo, limpa o histórico e sincroniza o canvas e painéis."""
         self._cancel_active_stroke()
+        self.clear_element_selection()
         self._map_data = map_data
+        self._maps_by_id[self._active_map_id] = map_data
         self.canvas.set_map(map_data)
         self.history.set_target(map_data)
         self.history.clear()
         if map_data.get_layer(self._active_layer_id) is None and map_data.layers:
             self._active_layer_id = map_data.layers[0].id
+        self.layers_panel.set_map(map_data, active_layer_id=self._active_layer_id)
+        self.minimap_widget.set_map(map_data)
+        self._sync_minimap_viewport()
         self._sync_history_actions()
+
+    def select_map(self, map_id: str) -> None:
+        """Carrega o mapa identificado por ``map_id`` como mapa ativo do editor."""
+        node = self.project.get_node(map_id)
+        self._active_map_id = node.id
+        target_map = self._maps_by_id.get(node.id)
+        if target_map is None:
+            target_map = HexMap.create_default(name=node.name)
+            self._maps_by_id[node.id] = target_map
+        else:
+            target_map.name = node.name
+        self.set_map(target_map)
+        self.map_tree_panel.select_map(node.id, emit_signal=False)
 
     def set_active_layer(self, layer_id: str) -> None:
         """Seleciona a camada ativa para edição."""
         if self._map_data.get_layer(layer_id) is None:
             raise KeyError(f"Camada não encontrada: {layer_id!r}.")
         self._cancel_active_stroke()
+        self.clear_element_selection()
         self._active_layer_id = layer_id
+        self.layers_panel.set_active_layer(layer_id)
 
     def set_active_tile_template(self, tile: PlacedTile) -> None:
         """Define o template de tile/autotile usado pela ferramenta Pincel."""
@@ -219,7 +427,7 @@ class EditorMainWindow(QMainWindow):
 
     def set_active_tool(self, tool: ToolType) -> None:
         """Seleciona a ferramenta ativa e sincroniza os botões da toolbar."""
-        if tool not in ("brush", "eraser", "eyedropper", "bucket"):
+        if tool not in ("brush", "eraser", "eyedropper", "bucket", "select"):
             raise ValueError(f"Ferramenta inválida: {tool!r}.")
         self._cancel_active_stroke()
         self._active_tool = tool
@@ -228,6 +436,7 @@ class EditorMainWindow(QMainWindow):
             "eraser": self.eraser_action,
             "eyedropper": self.eyedropper_action,
             "bucket": self.bucket_action,
+            "select": self.select_action,
         }
         target_action = action_map[tool]
         if not target_action.isChecked():
@@ -237,20 +446,76 @@ class EditorMainWindow(QMainWindow):
     def undo(self) -> bool:
         """Desfaz a última operação no histórico e atualiza o canvas."""
         self._cancel_active_stroke()
+        self._commit_transform_transaction()
         if not self.history.undo():
             return False
         self._sync_history_actions()
+        self.refresh_transform_inspector()
         self.canvas.update()
+        self.minimap_widget.refresh()
         return True
 
     def redo(self) -> bool:
         """Refaz a última operação desfeita e atualiza o canvas."""
         self._cancel_active_stroke()
+        self._commit_transform_transaction()
         if not self.history.redo():
             return False
         self._sync_history_actions()
+        self.refresh_transform_inspector()
         self.canvas.update()
+        self.minimap_widget.refresh()
         return True
+
+    def select_element_at(self, q: int, r: int) -> PlacedTile | None:
+        """Seleciona o elemento em ``(q, r)`` na camada ativa para inspeção/transformação."""
+        self._commit_transform_transaction()
+        layer = self._map_data.get_layer(self._active_layer_id)
+        if layer is None:
+            self.clear_element_selection()
+            return None
+        coord = (int(q), int(r))
+        tile = layer.tiles.get(coord)
+        if tile is None:
+            self.clear_element_selection()
+            return None
+
+        self._selected_element = (layer.id, coord)
+        self.canvas.set_selected_hex(coord)
+        self.transform_inspector.set_selection(
+            layer_name=layer.name,
+            coord=coord,
+            tile=tile,
+            locked=layer.locked,
+        )
+        self.selected_element_changed.emit(self._selected_element)
+        return replace(tile)
+
+    def clear_element_selection(self) -> None:
+        """Limpa a seleção atual e oculta o inspetor de transformação."""
+        self._commit_transform_transaction()
+        had_selection = self._selected_element is not None
+        self._selected_element = None
+        self.canvas.set_selected_hex(None)
+        self.transform_inspector.clear_selection()
+        if had_selection:
+            self.selected_element_changed.emit(None)
+
+    def refresh_transform_inspector(self) -> None:
+        """Ressincroniza o inspetor com o estado atual do elemento selecionado."""
+        if self._selected_element is None:
+            return
+        layer_id, coord = self._selected_element
+        layer = self._map_data.get_layer(layer_id)
+        if layer is None or coord not in layer.tiles:
+            self.clear_element_selection()
+            return
+        self.transform_inspector.set_selection(
+            layer_name=layer.name,
+            coord=coord,
+            tile=layer.tiles[coord],
+            locked=layer.locked,
+        )
 
     def pick_tile_at(self, q: int, r: int) -> PlacedTile | None:
         """Captura o tile/autotile em ``(q, r)`` para o pincel ativo (Conta-gotas).
@@ -282,7 +547,23 @@ class EditorMainWindow(QMainWindow):
 
         template = replace(picked, autotile_mask=None)
         self.set_active_tile_template(template)
+        self.asset_palette.select_asset(
+            template.asset_kind,
+            template.asset_file,
+            template.tile_index,
+        )
         return replace(template)
+
+    def _on_palette_asset_selected(self, tile_slice: TileSlice) -> None:
+        template = PlacedTile(
+            tileset_id=tile_slice.asset_file,
+            tile_id=str(tile_slice.tile_index),
+            asset_kind=tile_slice.asset_kind,
+            asset_file=tile_slice.asset_file,
+            tile_index=tile_slice.tile_index,
+            anchor=self._active_tile_template.anchor,
+        )
+        self.set_active_tile_template(template)
 
     def _sync_history_actions(self) -> None:
         can_undo = self.history.can_undo
@@ -302,6 +583,59 @@ class EditorMainWindow(QMainWindow):
             return None
         return layer
 
+    def _on_layers_changed(self, *_args: object) -> None:
+        if (
+            self._map_data.get_layer(self._active_layer_id) is None
+            and self._map_data.layers
+        ):
+            self._active_layer_id = self._map_data.layers[0].id
+            self.layers_panel.set_active_layer(self._active_layer_id)
+        self.refresh_transform_inspector()
+        self.canvas.update()
+        self.minimap_widget.refresh()
+
+    def _on_map_created(self, map_id: str) -> None:
+        node = self.project.get_node(map_id)
+        if map_id not in self._maps_by_id:
+            self._maps_by_id[map_id] = HexMap.create_default(name=node.name)
+
+    def _on_map_duplicated(self, source_id: str, cloned_id: str) -> None:
+        source_map = self._maps_by_id.get(source_id)
+        cloned_node = self.project.get_node(cloned_id)
+        if source_map is not None:
+            cloned_map = HexMap.from_dict(source_map.to_dict())
+            cloned_map.name = cloned_node.name
+        else:
+            cloned_map = HexMap.create_default(name=cloned_node.name)
+        self._maps_by_id[cloned_id] = cloned_map
+
+    def _on_map_removed(self, removed_ids: list[str]) -> None:
+        for map_id in removed_ids:
+            self._maps_by_id.pop(map_id, None)
+
+    def _sync_minimap_viewport(self, *_args: object) -> None:
+        canvas_w = max(1, self.canvas.width())
+        canvas_h = max(1, self.canvas.height())
+        wx0, wy0 = self.canvas.screen_to_world(0.0, 0.0)
+        wx1, wy1 = self.canvas.screen_to_world(float(canvas_w), float(canvas_h))
+        self.minimap_widget.set_viewport(
+            (wx0, wy0, wx1, wy1),
+            zoom=self.canvas.zoom,
+            canvas_size=(canvas_w, canvas_h),
+        )
+
+    def _on_minimap_world_center_requested(self, wx: float, wy: float) -> None:
+        canvas_w = max(1, self.canvas.width())
+        canvas_h = max(1, self.canvas.height())
+        pan_x, pan_y = compute_pan_for_world_center(
+            wx,
+            wy,
+            float(canvas_w),
+            float(canvas_h),
+            self.canvas.zoom,
+        )
+        self.canvas.set_pan(pan_x, pan_y)
+
     def _apply_brush_at(self, layer: MapLayer, q: int, r: int) -> None:
         before = layer.tiles.get((q, r))
         new_tile = replace(self._active_tile_template)
@@ -311,6 +645,7 @@ class EditorMainWindow(QMainWindow):
         update_cell_and_neighbors(layer, q, r)
         self.history.record_tile_change(layer, q, r, before, layer.tiles[(q, r)])
         self.canvas.update()
+        self.minimap_widget.refresh()
 
     def _apply_eraser_at(self, layer: MapLayer, q: int, r: int) -> None:
         before = layer.tiles.get((q, r))
@@ -320,9 +655,111 @@ class EditorMainWindow(QMainWindow):
         update_cell_and_neighbors(layer, q, r)
         self.history.record_tile_change(layer, q, r, before, None)
         self.canvas.update()
+        self.minimap_widget.refresh()
+
+    def _selected_layer_and_coord(self) -> tuple[MapLayer, tuple[int, int]] | None:
+        if self._selected_element is None:
+            return None
+        layer_id, coord = self._selected_element
+        layer = self._map_data.get_layer(layer_id)
+        if layer is None or coord not in layer.tiles:
+            return None
+        return (layer, coord)
+
+    def _begin_transform_transaction(self, layer: MapLayer) -> None:
+        if self._is_transforming:
+            return
+        self.history.begin_transaction("Transformar elemento", layer=layer)
+        self._is_transforming = True
+
+    def _commit_transform_transaction(self) -> None:
+        if not self._is_transforming:
+            return
+        self._is_transforming = False
+        self.history.commit_transaction()
+        self._sync_history_actions()
+
+    def _on_transform_interaction_started(self) -> None:
+        resolved = self._selected_layer_and_coord()
+        if resolved is None:
+            return
+        layer, _ = resolved
+        if layer.locked:
+            return
+        self._begin_transform_transaction(layer)
+
+    def _on_transform_preview_requested(
+        self,
+        scale: float,
+        offset_x: float,
+        offset_y: float,
+    ) -> None:
+        resolved = self._selected_layer_and_coord()
+        if resolved is None:
+            return
+        layer, coord = resolved
+        if layer.locked:
+            self.refresh_transform_inspector()
+            return
+        self._begin_transform_transaction(layer)
+        apply_tile_transform(
+            layer,
+            coord,
+            scale=scale,
+            offset_x=offset_x,
+            offset_y=offset_y,
+            history=self.history,
+        )
+        self.canvas.update()
+
+    def _on_transform_commit_requested(
+        self,
+        scale: float,
+        offset_x: float,
+        offset_y: float,
+    ) -> None:
+        resolved = self._selected_layer_and_coord()
+        if resolved is None:
+            self._commit_transform_transaction()
+            return
+        layer, coord = resolved
+        if layer.locked:
+            self._commit_transform_transaction()
+            self.refresh_transform_inspector()
+            return
+        if not self._is_transforming:
+            self._begin_transform_transaction(layer)
+        apply_tile_transform(
+            layer,
+            coord,
+            scale=scale,
+            offset_x=offset_x,
+            offset_y=offset_y,
+            history=self.history,
+        )
+        self._commit_transform_transaction()
+        self.canvas.update()
+
+    def _on_transform_reset_requested(self) -> None:
+        self._commit_transform_transaction()
+        resolved = self._selected_layer_and_coord()
+        if resolved is None:
+            return
+        layer, coord = resolved
+        if layer.locked:
+            self.refresh_transform_inspector()
+            return
+        command = reset_tile_transform(layer, coord, history=self.history)
+        if command is not None:
+            self._sync_history_actions()
+            self.refresh_transform_inspector()
+            self.canvas.update()
 
     def _on_canvas_hex_pressed(self, q: int, r: int, button: int) -> None:
         if button != int(Qt.MouseButton.LeftButton.value):
+            return
+        if self._active_tool == "select":
+            self.select_element_at(q, r)
             return
         if self._active_tool == "eyedropper":
             self.pick_tile_at(q, r)
@@ -344,6 +781,7 @@ class EditorMainWindow(QMainWindow):
             if result.changed:
                 self._sync_history_actions()
                 self.canvas.update()
+                self.minimap_widget.refresh()
             return
 
         label = "Pintar tiles" if self._active_tool == "brush" else "Apagar tiles"
@@ -380,6 +818,10 @@ class EditorMainWindow(QMainWindow):
     def _on_canvas_focus_lost(self) -> None:
         self._cancel_active_stroke()
 
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_minimap_viewport()
+
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.isAutoRepeat():
             super().keyPressEvent(event)
@@ -401,6 +843,10 @@ class EditorMainWindow(QMainWindow):
                 return
             if key == Qt.Key.Key_F:
                 self.set_active_tool("bucket")
+                event.accept()
+                return
+            if key == Qt.Key.Key_V:
+                self.set_active_tool("select")
                 event.accept()
                 return
         elif mods == Qt.KeyboardModifier.ControlModifier:

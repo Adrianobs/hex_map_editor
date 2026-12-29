@@ -176,6 +176,7 @@ class HexMapCanvas(QWidget):
         self._show_grid: bool = True
 
         self._hovered_hex: tuple[int, int] | None = None
+        self._selected_hex: tuple[int, int] | None = None
         self._space_pressed: bool = False
         self._is_panning: bool = False
         self._last_pan_pos: QPointF | None = None
@@ -210,9 +211,22 @@ class HexMapCanvas(QWidget):
     def hovered_hex(self) -> tuple[int, int] | None:
         return self._hovered_hex
 
+    @property
+    def selected_hex(self) -> tuple[int, int] | None:
+        return self._selected_hex
+
+    def set_selected_hex(self, coord: tuple[int, int] | None) -> None:
+        """Define o hexágono selecionado para destaque visual sutil no canvas."""
+        normalized = (int(coord[0]), int(coord[1])) if coord is not None else None
+        if self._selected_hex == normalized:
+            return
+        self._selected_hex = normalized
+        self.update()
+
     def set_map(self, map_data: HexMap | None) -> None:
         """Define o mapa ativo a ser renderizado no canvas."""
         self._map_data = map_data
+        self._selected_hex = None
         self.update()
 
     def set_asset_catalog(self, catalog: AssetCatalog | None) -> None:
@@ -446,6 +460,16 @@ class HexMapCanvas(QWidget):
                         [self.world_to_screen(vx, vy) for vx, vy in corners]
                     )
                     painter.drawPolygon(polygon)
+            painter.restore()
+
+        if self._selected_hex is not None:
+            sq, sr = self._selected_hex
+            corners = hex_corners(sq, sr, hex_size, iso_y_scale, orientation)
+            polygon = QPolygonF([self.world_to_screen(vx, vy) for vx, vy in corners])
+            painter.save()
+            painter.setPen(QPen(QColor(80, 210, 255, 235), 2.5))
+            painter.setBrush(QColor(80, 210, 255, 30))
+            painter.drawPolygon(polygon)
             painter.restore()
 
         if self._hovered_hex is not None:

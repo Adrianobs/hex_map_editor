@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from pytestqt.qtbot import QtBot
@@ -12,21 +13,28 @@ from pytestqt.qtbot import QtBot
 from editor.app import EditorMainWindow
 
 
-def test_editor_main_window_opens(qtbot: QtBot) -> None:
+def test_editor_main_window_opens(
+    qtbot: QtBot,
+    ui_pause: Callable[[int | None], None],
+) -> None:
     window = EditorMainWindow()
     qtbot.addWidget(window)
     window.show()
+    qtbot.waitExposed(window)
+    ui_pause()
 
     assert window.isVisible()
     assert window.windowTitle() == "hex_map_editor"
     assert window.toolbar is not None
     assert window.sidebar_dock is not None
+    assert window.canvas is not None
+    assert window.close() is True
 
 
 def test_python_module_editor_smoke_exit() -> None:
     """Garante que ``python -m editor`` sobe sem erros e encerra limpo."""
     env = os.environ.copy()
-    env["QT_QPA_PLATFORM"] = "offscreen"
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
     repo_root = Path(__file__).resolve().parent.parent.parent
 
     code = (

@@ -1,10 +1,11 @@
-"""Janela principal mínima do hex_map_editor (bootstrap)."""
+"""Janela principal do hex_map_editor."""
 
 from __future__ import annotations
 
 import sys
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QDockWidget,
@@ -14,6 +15,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from editor.canvas import HexMapCanvas
 
 
 class EditorMainWindow(QMainWindow):
@@ -40,10 +43,17 @@ class EditorMainWindow(QMainWindow):
         self.sidebar_dock.setWidget(sidebar_content)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.sidebar_dock)
 
-        canvas_placeholder = QLabel("Canvas hexagonal (em breve)", self)
-        canvas_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        canvas_placeholder.setObjectName("canvas_placeholder")
-        self.setCentralWidget(canvas_placeholder)
+        self.canvas = HexMapCanvas(self)
+        self.setCentralWidget(self.canvas)
+
+        self.toggle_grid_action = QAction("Grade (G)", self)
+        self.toggle_grid_action.setObjectName("toggle_grid_action")
+        self.toggle_grid_action.setCheckable(True)
+        self.toggle_grid_action.setChecked(self.canvas.show_grid)
+        self.toggle_grid_action.setShortcut(QKeySequence("G"))
+        self.toggle_grid_action.toggled.connect(self.canvas.set_show_grid)
+        self.canvas.grid_visibility_changed.connect(self.toggle_grid_action.setChecked)
+        self.toolbar.addAction(self.toggle_grid_action)
 
 
 def main(argv: list[str] | None = None) -> int:

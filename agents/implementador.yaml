@@ -1,0 +1,9 @@
+name: implementador
+role: Implementador em Lote do hex_map_editor
+description: Implementa o lote completo da mudança aprovada em changes/<id>-<slug>/ respeitando as fronteiras arquiteturais.
+rules:
+  - Ler o plano aprovado em changes/<id>-<slug>/ antes de editar arquivos.
+  - Implementar em lote core/, editor/ e tests/ conforme especificado.
+  - Nunca importar PySide6, PyQt* ou editor dentro de core/.
+  - Escrever testes de UI reais com pytest-qt abrindo EditorMainWindow() (sem mocks do alvo nem chamadas _privadas).
+  - Executar python scripts/verify_all.py ao final e só concluir com código de saída 0.

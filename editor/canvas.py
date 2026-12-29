@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
@@ -159,6 +161,8 @@ class HexMapCanvas(QWidget):
     focus_lost = Signal()
     grid_visibility_changed = Signal(bool)
     camera_changed = Signal(float, float, float)
+    selected_region_changed = Signal(object)
+    escape_pressed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -177,6 +181,12 @@ class HexMapCanvas(QWidget):
 
         self._hovered_hex: tuple[int, int] | None = None
         self._selected_hex: tuple[int, int] | None = None
+        self._selection_mode_enabled: bool = False
+        self._selected_region: set[tuple[int, int]] = set()
+        self._is_selecting_region: bool = False
+        self._selection_start_pos: QPointF | None = None
+        self._selection_current_pos: QPointF | None = None
+        self._paste_preview_tiles: list[tuple[tuple[int, int], PlacedTile]] = []
         self._space_pressed: bool = False
         self._is_panning: bool = False
         self._last_pan_pos: QPointF | None = None
@@ -215,6 +225,70 @@ class HexMapCanvas(QWidget):
     def selected_hex(self) -> tuple[int, int] | None:
         return self._selected_hex
 
+    @property
+    def selected_region(self) -> frozenset[tuple[int, int]]:
+        return frozenset(self._selected_region)
+
+    @property
+    def selection_mode_enabled(self) -> bool:
+        return self._selection_mode_enabled
+
+    def set_selection_mode(self, enabled: bool) -> None:
+        """Ativa ou desativa o modo de seleção retangular de região."""
+        new_state = bool(enabled)
+        if self._selection_mode_enabled == new_state:
+            return
+        self._selection_mode_enabled = new_state
+        if not new_state and self._is_selecting_region:
+            self._is_selecting_region = False
+            self._selection_start_pos = None
+            self._selection_current_pos = None
+            self.update()
+
+    def set_selected_region(self, coords: Iterable[tuple[int, int]]) -> None:
+        """Define explicitamente o conjunto de células selecionadas no canvas."""
+        normalized: set[tuple[int, int]] = set()
+        for q, r in coords:
+            iq, ir = int(q), int(r)
+            if self._map_data is None or (
+                0 <= iq < self._map_data.width and 0 <= ir < self._map_data.height
+            ):
+                normalized.add((iq, ir))
+        if normalized == self._selected_region:
+            return
+        self._selected_region = normalized
+        self.selected_region_changed.emit(frozenset(self._selected_region))
+        self.update()
+
+    def clear_selected_region(self) -> None:
+        """Limpa a seleção atual de região e eventual arraste em andamento."""
+        changed = bool(self._selected_region) or self._is_selecting_region
+        self._selected_region.clear()
+        self._is_selecting_region = False
+        self._selection_start_pos = None
+        self._selection_current_pos = None
+        if changed:
+            self.selected_region_changed.emit(frozenset())
+            self.update()
+
+    def set_paste_preview(
+        self,
+        targets: list[tuple[tuple[int, int], PlacedTile]] | None,
+    ) -> None:
+        """Define os tiles de pré-visualização translúcida (ghost preview)."""
+        new_targets = list(targets) if targets else []
+        if new_targets == self._paste_preview_tiles:
+            return
+        self._paste_preview_tiles = new_targets
+        self.update()
+
+    def clear_paste_preview(self) -> None:
+        """Remove o ghost preview de colagem do canvas."""
+        if not self._paste_preview_tiles:
+            return
+        self._paste_preview_tiles.clear()
+        self.update()
+
     def set_selected_hex(self, coord: tuple[int, int] | None) -> None:
         """Define o hexágono selecionado para destaque visual sutil no canvas."""
         normalized = (int(coord[0]), int(coord[1])) if coord is not None else None
@@ -227,6 +301,11 @@ class HexMapCanvas(QWidget):
         """Define o mapa ativo a ser renderizado no canvas."""
         self._map_data = map_data
         self._selected_hex = None
+        self._selected_region.clear()
+        self._is_selecting_region = False
+        self._selection_start_pos = None
+        self._selection_current_pos = None
+        self._paste_preview_tiles.clear()
         self.update()
 
     def set_asset_catalog(self, catalog: AssetCatalog | None) -> None:
@@ -462,6 +541,66 @@ class HexMapCanvas(QWidget):
                     painter.drawPolygon(polygon)
             painter.restore()
 
+        if self._selected_region:
+            painter.save()
+            painter.setPen(QPen(QColor(70, 175, 255, 215), 2.0))
+            painter.setBrush(QColor(70, 175, 255, 55))
+            for sq, sr in sorted(self._selected_region):
+                corners = hex_corners(sq, sr, hex_size, iso_y_scale, orientation)
+                polygon = QPolygonF(
+                    [self.world_to_screen(vx, vy) for vx, vy in corners]
+                )
+                painter.drawPolygon(polygon)
+            painter.restore()
+
+        if self._paste_preview_tiles:
+            painter.save()
+            painter.setOpacity(0.5)
+            for (pq, pr), tile in self._paste_preview_tiles:
+                if not (
+                    0 <= pq < self._map_data.width and 0 <= pr < self._map_data.height
+                ):
+                    continue
+                cx, cy = hex_to_pixel(pq, pr, hex_size, iso_y_scale, orientation)
+                pixmap = self._resolve_tile_pixmap(tile)
+                sprite_size = (
+                    (pixmap.width(), pixmap.height())
+                    if pixmap is not None and not pixmap.isNull()
+                    else None
+                )
+                rx, ry, rw, rh = compute_tile_world_rect(
+                    cx, cy, hex_size, tile, sprite_size
+                )
+                top_left = self.world_to_screen(rx, ry)
+                target_rect = QRectF(
+                    top_left.x(),
+                    top_left.y(),
+                    rw * self._zoom,
+                    rh * self._zoom,
+                )
+                if pixmap is not None and not pixmap.isNull():
+                    painter.drawPixmap(target_rect, pixmap, QRectF(pixmap.rect()))
+                else:
+                    painter.setPen(QPen(QColor(130, 235, 170, 200), 1.5))
+                    painter.setBrush(_fallback_color_for_tile(tile))
+                    painter.drawRoundedRect(target_rect, 4.0, 4.0)
+            painter.restore()
+
+        if (
+            self._is_selecting_region
+            and self._selection_start_pos is not None
+            and self._selection_current_pos is not None
+        ):
+            selection_rect = QRectF(
+                self._selection_start_pos, self._selection_current_pos
+            ).normalized()
+            painter.save()
+            pen = QPen(QColor(110, 210, 255, 235), 1.5, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(QColor(110, 210, 255, 35))
+            painter.drawRect(selection_rect)
+            painter.restore()
+
         if self._selected_hex is not None:
             sq, sr = self._selected_hex
             corners = hex_corners(sq, sr, hex_size, iso_y_scale, orientation)
@@ -517,8 +656,43 @@ class HexMapCanvas(QWidget):
         button_value = int(button.value)
         self._press_hex = (q, r)
         self._press_button = button_value
+        if self._selection_mode_enabled and button == Qt.MouseButton.LeftButton:
+            self._is_selecting_region = True
+            self._selection_start_pos = pos
+            self._selection_current_pos = pos
+            if self._map_data is not None and (
+                0 <= q < self._map_data.width and 0 <= r < self._map_data.height
+            ):
+                self.set_selected_region([(q, r)])
+            else:
+                self.set_selected_region([])
         self.hex_pressed.emit(q, r, button_value)
         event.accept()
+
+    def _update_region_from_drag(self) -> None:
+        if (
+            self._map_data is None
+            or self._selection_start_pos is None
+            or self._selection_current_pos is None
+        ):
+            return
+        rect = QRectF(
+            self._selection_start_pos, self._selection_current_pos
+        ).normalized()
+        selected: list[tuple[int, int]] = []
+        for r in range(self._map_data.height):
+            for q in range(self._map_data.width):
+                center = self.hex_to_screen(q, r)
+                if rect.contains(center):
+                    selected.append((q, r))
+        if not selected:
+            q, r = self.screen_to_hex(
+                self._selection_current_pos.x(), self._selection_current_pos.y()
+            )
+            if 0 <= q < self._map_data.width and 0 <= r < self._map_data.height:
+                selected.append((q, r))
+        self.set_selected_region(selected)
+        self.update()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         pos = event.position()
@@ -530,6 +704,13 @@ class HexMapCanvas(QWidget):
             return
 
         self._update_hovered_hex(pos)
+        if self._is_selecting_region and bool(
+            event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            self._selection_current_pos = pos
+            self._update_region_from_drag()
+            event.accept()
+            return
         buttons_value = int(event.buttons().value)
         if buttons_value != 0:
             q, r = self.screen_to_hex(pos.x(), pos.y())
@@ -548,6 +729,14 @@ class HexMapCanvas(QWidget):
             )
             event.accept()
             return
+
+        if self._is_selecting_region and event.button() == Qt.MouseButton.LeftButton:
+            self._selection_current_pos = pos
+            self._update_region_from_drag()
+            self._is_selecting_region = False
+            self._selection_start_pos = None
+            self._selection_current_pos = None
+            self.update()
 
         q, r = self.screen_to_hex(pos.x(), pos.y())
         button_value = int(event.button().value)
@@ -575,6 +764,12 @@ class HexMapCanvas(QWidget):
             return
         if event.key() == Qt.Key.Key_G and not event.isAutoRepeat():
             self.toggle_grid()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Escape and not event.isAutoRepeat():
+            self.clear_selected_region()
+            self.clear_paste_preview()
+            self.escape_pressed.emit()
             event.accept()
             return
         super().keyPressEvent(event)

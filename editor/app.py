@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from core.asset_catalog import AssetCatalog, TileSlice, scan_asset_catalog
 from core.autotile import is_autotile, update_cell_and_neighbors
+from core.clipboard import TileClipboard
 from core.flood_fill import flood_fill_layer
 from core.history import UndoRedoStack
 from core.map_model import HexMap, MapLayer, PlacedTile
@@ -141,6 +142,8 @@ class EditorMainWindow(QMainWindow):
         self._active_map_id: str = "map_001"
         self._maps_by_id: dict[str, HexMap] = {self._active_map_id: self._map_data}
         self.history: UndoRedoStack = UndoRedoStack(self._map_data)
+        self.clipboard: TileClipboard = TileClipboard()
+        self._paste_preview_active: bool = False
         self._active_tool: ToolType = "brush"
         self._active_layer_id: str = "ground"
         self._active_tile_template: PlacedTile = _default_tile_template()
@@ -268,6 +271,24 @@ class EditorMainWindow(QMainWindow):
 
         self.toolbar.addSeparator()
 
+        self.copy_action = QAction("Copiar (Ctrl+C)", self)
+        self.copy_action.setObjectName("copy_action")
+        self.copy_action.setToolTip("Copiar região selecionada (Ctrl+C)")
+        self.copy_action.setShortcut(QKeySequence("Ctrl+C"))
+        self.copy_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.copy_action.triggered.connect(self.copy_selected_region)
+        self.toolbar.addAction(self.copy_action)
+
+        self.paste_action = QAction("Colar (Ctrl+V)", self)
+        self.paste_action.setObjectName("paste_action")
+        self.paste_action.setToolTip("Colar região copiada (Ctrl+V)")
+        self.paste_action.setShortcut(QKeySequence("Ctrl+V"))
+        self.paste_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.paste_action.triggered.connect(self.paste_clipboard_region)
+        self.toolbar.addAction(self.paste_action)
+
+        self.toolbar.addSeparator()
+
         self.undo_action = QAction("Desfazer (Ctrl+Z)", self)
         self.undo_action.setObjectName("undo_action")
         self.undo_action.setToolTip("Desfazer (Ctrl+Z)")
@@ -303,6 +324,8 @@ class EditorMainWindow(QMainWindow):
         self.canvas.alt_hex_pressed.connect(self.pick_tile_at)
         self.canvas.focus_lost.connect(self._on_canvas_focus_lost)
         self.canvas.camera_changed.connect(self._sync_minimap_viewport)
+        self.canvas.hovered_hex_changed.connect(self._on_canvas_hovered_hex_changed)
+        self.canvas.escape_pressed.connect(self.clear_region_selection)
 
         self.asset_palette.asset_selected.connect(self._on_palette_asset_selected)
         self.asset_palette.reload_requested.connect(self.reload_asset_catalog)
@@ -431,6 +454,7 @@ class EditorMainWindow(QMainWindow):
             raise ValueError(f"Ferramenta inválida: {tool!r}.")
         self._cancel_active_stroke()
         self._active_tool = tool
+        self.canvas.set_selection_mode(tool == "select")
         action_map = {
             "brush": self.brush_action,
             "eraser": self.eraser_action,
@@ -500,6 +524,92 @@ class EditorMainWindow(QMainWindow):
         self.transform_inspector.clear_selection()
         if had_selection:
             self.selected_element_changed.emit(None)
+
+    def clear_region_selection(self) -> None:
+        """Limpa a seleção de região, o preview de colagem e a seleção de elemento."""
+        self._paste_preview_active = False
+        self.canvas.clear_selected_region()
+        self.canvas.clear_paste_preview()
+        self.clear_element_selection()
+
+    def copy_selected_region(self) -> int:
+        """Copia os tiles da região selecionada na camada ativa para o clipboard."""
+        layer = self._map_data.get_layer(self._active_layer_id)
+        if layer is None:
+            return 0
+        coords = set(self.canvas.selected_region)
+        if not coords and self._selected_element is not None:
+            sel_layer_id, sel_coord = self._selected_element
+            if sel_layer_id == self._active_layer_id:
+                coords.add(sel_coord)
+        if not coords:
+            return 0
+        copied = self.clipboard.copy_region(layer, coords)
+        if copied > 0:
+            self._paste_preview_active = True
+            self._update_paste_preview()
+            self.statusBar().showMessage(f"{copied} tile(s) copiado(s).", 2500)
+        return copied
+
+    def paste_clipboard_region(
+        self,
+        target: tuple[int, int] | None = None,
+    ) -> bool:
+        """Cola o conteúdo do clipboard na camada ativa em 1 operação no histórico."""
+        if self.clipboard.is_empty:
+            return False
+        layer = self._map_data.get_layer(self._active_layer_id)
+        if layer is None:
+            return False
+        if layer.locked:
+            self.statusBar().showMessage(
+                f"Camada '{layer.name}' está travada; colagem ignorada.", 3000
+            )
+            return False
+
+        resolved_target = target
+        if resolved_target is None:
+            resolved_target = self.canvas.hovered_hex
+        if resolved_target is None:
+            resolved_target = self.canvas.selected_hex
+        if resolved_target is None and self.canvas.selected_region:
+            resolved_target = min(
+                self.canvas.selected_region, key=lambda c: (c[1], c[0])
+            )
+        if resolved_target is None:
+            resolved_target = (0, 0)
+
+        self._cancel_active_stroke()
+        self._commit_transform_transaction()
+        prev_undo_count = self.history.undo_count
+        self.clipboard.paste_region(
+            self._map_data,
+            self._active_layer_id,
+            resolved_target,
+            history=self.history,
+        )
+        changed = self.history.undo_count > prev_undo_count
+        if changed:
+            self._sync_history_actions()
+            self.refresh_transform_inspector()
+            self.canvas.update()
+            self.minimap_widget.refresh()
+        return changed
+
+    def _update_paste_preview(self) -> None:
+        if (
+            not self._paste_preview_active
+            or self.clipboard.is_empty
+            or self.canvas.hovered_hex is None
+        ):
+            self.canvas.clear_paste_preview()
+            return
+        self.canvas.set_paste_preview(
+            self.clipboard.preview_targets(self.canvas.hovered_hex)
+        )
+
+    def _on_canvas_hovered_hex_changed(self, _coord: object) -> None:
+        self._update_paste_preview()
 
     def refresh_transform_inspector(self) -> None:
         """Ressincroniza o inspetor com o estado atual do elemento selecionado."""
@@ -849,7 +959,19 @@ class EditorMainWindow(QMainWindow):
                 self.set_active_tool("select")
                 event.accept()
                 return
+            if key == Qt.Key.Key_Escape:
+                self.clear_region_selection()
+                event.accept()
+                return
         elif mods == Qt.KeyboardModifier.ControlModifier:
+            if key == Qt.Key.Key_C:
+                self.copy_selected_region()
+                event.accept()
+                return
+            if key == Qt.Key.Key_V:
+                self.paste_clipboard_region()
+                event.accept()
+                return
             if key == Qt.Key.Key_Z:
                 self.undo()
                 event.accept()

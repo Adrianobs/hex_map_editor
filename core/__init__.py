@@ -30,6 +30,16 @@ from core.map_model import (
     save_map,
     validate_map_dict,
 )
+from core.project_model import (
+    MAPS_DIRNAME,
+    PROJECT_FILENAME,
+    PROJECT_SCHEMA_VERSION,
+    MapNode,
+    Project,
+    load_project,
+    save_project,
+    validate_project_dict,
+)
 
 __all__ = [
     "Anchor",
@@ -39,13 +49,18 @@ __all__ = [
     "DEFAULT_LAYERS",
     "HEX_DIRECTIONS",
     "HexMap",
+    "MAPS_DIRNAME",
     "MAX_SUGGESTED_ISO_Y_SCALE",
     "MIN_SUGGESTED_ISO_Y_SCALE",
     "MapLayer",
+    "MapNode",
     "MapOrientation",
     "Orientation",
+    "PROJECT_FILENAME",
+    "PROJECT_SCHEMA_VERSION",
     "PixelPoint",
     "PlacedTile",
+    "Project",
     "SCHEMA_VERSION",
     "TileInstance",
     "create_default_layers",
@@ -55,7 +70,10 @@ __all__ = [
     "hex_neighbors",
     "hex_to_pixel",
     "load_map",
+    "load_project",
     "pixel_to_hex",
     "save_map",
+    "save_project",
     "validate_map_dict",
+    "validate_project_dict",
 ]

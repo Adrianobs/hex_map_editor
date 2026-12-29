@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
+    QFocusEvent,
     QImage,
     QKeyEvent,
     QMouseEvent,
@@ -154,6 +155,8 @@ class HexMapCanvas(QWidget):
     hex_moved = Signal(int, int, int)
     hex_released = Signal(int, int, int)
     hex_clicked = Signal(int, int, int)
+    alt_hex_pressed = Signal(int, int)
+    focus_lost = Signal()
     grid_visibility_changed = Signal(bool)
     camera_changed = Signal(float, float, float)
 
@@ -481,6 +484,12 @@ class HexMapCanvas(QWidget):
 
         self._update_hovered_hex(pos)
         q, r = self.screen_to_hex(pos.x(), pos.y())
+        if button == Qt.MouseButton.LeftButton and bool(
+            event.modifiers() & Qt.KeyboardModifier.AltModifier
+        ):
+            self.alt_hex_pressed.emit(q, r)
+            event.accept()
+            return
         button_value = int(button.value)
         self._press_hex = (q, r)
         self._press_button = button_value
@@ -528,6 +537,10 @@ class HexMapCanvas(QWidget):
     def leaveEvent(self, event: object) -> None:  # noqa: N802
         del event
         self._update_hovered_hex(None)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802
+        self.focus_lost.emit()
+        super().focusOutEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():

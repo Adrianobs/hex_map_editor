@@ -31,6 +31,7 @@ from core.transform import apply_tile_transform, reset_tile_transform
 from editor.asset_generator_dialog import AssetGeneratorDialog
 from editor.asset_palette import AssetPaletteWidget
 from editor.canvas import HexMapCanvas
+from editor.export_dialog import ExportDialog
 from editor.layers_panel import LayersPanel
 from editor.map_tree_panel import MapTreePanel
 from editor.minimap import MinimapWidget, compute_pan_for_world_center
@@ -154,6 +155,10 @@ class EditorMainWindow(QMainWindow):
         self._assets_root: Path = Path.cwd()
         self._asset_catalog: AssetCatalog = scan_asset_catalog(self._assets_root)
         self.asset_generator_dialog: AssetGeneratorDialog | None = None
+        self.export_dialog: ExportDialog | None = None
+
+        self.file_menu = self.menuBar().addMenu("Arquivo")
+        self.file_menu.setObjectName("file_menu")
 
         self.assets_menu = self.menuBar().addMenu("Assets")
         self.assets_menu.setObjectName("assets_menu")
@@ -216,6 +221,7 @@ class EditorMainWindow(QMainWindow):
 
         self.canvas = HexMapCanvas(self)
         self.canvas.set_map(self._map_data)
+        self.canvas.set_catalog(self._asset_catalog)
         self.setCentralWidget(self.canvas)
 
         self.tool_action_group = QActionGroup(self)
@@ -316,14 +322,25 @@ class EditorMainWindow(QMainWindow):
 
         self.toggle_grid_action = QAction("Grade (G)", self)
         self.toggle_grid_action.setObjectName("toggle_grid_action")
+        self.toggle_grid_action.setToolTip("Alternar grade hexagonal (G)")
         self.toggle_grid_action.setCheckable(True)
         self.toggle_grid_action.setChecked(self.canvas.show_grid)
         self.toggle_grid_action.setShortcut(QKeySequence("G"))
+        self.toggle_grid_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
         self.toggle_grid_action.toggled.connect(self.canvas.set_show_grid)
         self.canvas.grid_visibility_changed.connect(self.toggle_grid_action.setChecked)
         self.toolbar.addAction(self.toggle_grid_action)
 
         self.toolbar.addSeparator()
+
+        self.export_action = QAction("Exportar...", self)
+        self.export_action.setObjectName("export_action")
+        self.export_action.setToolTip("Exportar mapa para JSON ou PNG (Ctrl+E)")
+        self.export_action.setShortcut(QKeySequence("Ctrl+E"))
+        self.export_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.export_action.triggered.connect(self.open_export_dialog)
+        self.toolbar.addAction(self.export_action)
+        self.file_menu.addAction(self.export_action)
 
         self.asset_generator_action = QAction("Gerar Asset...", self)
         self.asset_generator_action.setObjectName("asset_generator_action")
@@ -413,15 +430,37 @@ class EditorMainWindow(QMainWindow):
         return self.reload_asset_catalog()
 
     def set_asset_catalog(self, catalog: AssetCatalog) -> None:
-        """Atualiza o catálogo global exibido na paleta lateral."""
+        """Atualiza o catálogo global exibido na paleta lateral e no canvas."""
         self._asset_catalog = catalog
         self.asset_palette.set_catalog(catalog)
+        self.canvas.set_catalog(catalog)
 
     def reload_asset_catalog(self) -> AssetCatalog:
         """Reexecuta a varredura de ``assets/`` e atualiza a paleta."""
         catalog = scan_asset_catalog(self._assets_root)
         self.set_asset_catalog(catalog)
         return catalog
+
+    def open_export_dialog(self) -> ExportDialog:
+        """Abre o diálogo de exportação conectado ao mapa ativo e catálogo atual."""
+        if self.export_dialog is None:
+            self.export_dialog = ExportDialog(
+                self._map_data,
+                self._asset_catalog,
+                self,
+            )
+            self.export_dialog.export_completed.connect(self._on_export_completed)
+        else:
+            self.export_dialog.set_context(self._map_data, self._asset_catalog)
+        self.export_dialog.show()
+        self.export_dialog.raise_()
+        self.export_dialog.activateWindow()
+        return self.export_dialog
+
+    def _on_export_completed(self, fmt: str, path_str: str) -> None:
+        self.statusBar().showMessage(
+            f"Mapa exportado ({fmt.upper()}) em {path_str}", 4000
+        )
 
     def open_asset_generator_dialog(self) -> AssetGeneratorDialog:
         """Abre o diálogo do Gerador de Assets conectado ao catálogo atual."""
@@ -1003,11 +1042,19 @@ class EditorMainWindow(QMainWindow):
                 self.set_active_tool("select")
                 event.accept()
                 return
+            if key == Qt.Key.Key_G:
+                self.canvas.toggle_grid()
+                event.accept()
+                return
             if key == Qt.Key.Key_Escape:
                 self.clear_region_selection()
                 event.accept()
                 return
         elif mods == Qt.KeyboardModifier.ControlModifier:
+            if key == Qt.Key.Key_E:
+                self.open_export_dialog()
+                event.accept()
+                return
             if key == Qt.Key.Key_C:
                 self.copy_selected_region()
                 event.accept()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
@@ -146,6 +148,208 @@ def _fallback_color_for_tile(tile: PlacedTile) -> QColor:
     seed = hash((tile.tileset_id, tile.tile_id, tile.autotile_mask))
     hue = abs(seed) % 360
     return QColor.fromHsv(hue, 140, 200, 210)
+
+
+def _resolve_tile_pixmap_from_catalog(
+    tile: PlacedTile,
+    catalog: AssetCatalog | None,
+    cache: dict[tuple[str, str, int], QPixmap],
+) -> QPixmap | None:
+    if catalog is None:
+        return None
+
+    asset_kind: AssetKind = (
+        tile.asset_kind
+        if tile.asset_kind is not None
+        else ("autotile" if tile.autotile_mask is not None else "tile")
+    )
+    asset_file = tile.asset_file or tile.tileset_id
+
+    entry: AssetEntry | None = catalog.get_entry(asset_kind, asset_file)
+    if entry is None:
+        return None
+
+    if tile.tile_index is not None:
+        target_index = tile.tile_index
+    elif tile.autotile_mask is not None:
+        target_index = tile.autotile_mask
+    elif tile.tile_id.isdigit():
+        target_index = int(tile.tile_id)
+    else:
+        target_index = 0
+
+    tile_slice: TileSlice | None = catalog.get_tile_slice(
+        asset_kind, asset_file, target_index
+    )
+    if tile_slice is None and entry.tiles:
+        tile_slice = entry.tiles[target_index % len(entry.tiles)]
+    if tile_slice is None:
+        return None
+
+    cache_key = (asset_kind, asset_file, tile_slice.tile_index)
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    rgba_bytes = extract_tile_rgba(entry, tile_slice)
+    image = QImage(
+        rgba_bytes,
+        tile_slice.width,
+        tile_slice.height,
+        tile_slice.width * 4,
+        QImage.Format.Format_RGBA8888,
+    ).copy()
+    pixmap = QPixmap.fromImage(image)
+    cache[cache_key] = pixmap
+    return pixmap
+
+
+def render_map_to_image(
+    map_data: HexMap,
+    *,
+    catalog: AssetCatalog | None = None,
+    transparent_background: bool = True,
+    background_color: QColor | None = None,
+    include_grid: bool = False,
+    padding: float = 8.0,
+) -> QImage:
+    """Renderiza os limites completos de ``map_data`` em uma ``QImage`` ARGB32."""
+    hex_size = map_data.hex_size
+    iso_y_scale = map_data.iso_y_scale
+    orientation = map_data.orientation
+    pixmap_cache: dict[tuple[str, str, int], QPixmap] = {}
+
+    min_x = float("inf")
+    min_y = float("inf")
+    max_x = float("-inf")
+    max_y = float("-inf")
+
+    for r in range(map_data.height):
+        for q in range(map_data.width):
+            for vx, vy in hex_corners(q, r, hex_size, iso_y_scale, orientation):
+                min_x = min(min_x, vx)
+                min_y = min(min_y, vy)
+                max_x = max(max_x, vx)
+                max_y = max(max_y, vy)
+
+    ordered_layers = sorted(
+        enumerate(map_data.layers),
+        key=lambda item: (item[1].z_index, item[0]),
+    )
+
+    for _, layer in ordered_layers:
+        if not layer.visible or layer.opacity <= 0.0:
+            continue
+        for (q, r), tile in layer.tiles.items():
+            cx, cy = hex_to_pixel(q, r, hex_size, iso_y_scale, orientation)
+            pixmap = _resolve_tile_pixmap_from_catalog(tile, catalog, pixmap_cache)
+            sprite_size = (
+                (pixmap.width(), pixmap.height())
+                if pixmap is not None and not pixmap.isNull()
+                else None
+            )
+            rx, ry, rw, rh = compute_tile_world_rect(
+                cx, cy, hex_size, tile, sprite_size
+            )
+            min_x = min(min_x, rx)
+            min_y = min(min_y, ry)
+            max_x = max(max_x, rx + rw)
+            max_y = max(max_y, ry + rh)
+
+    if not math.isfinite(min_x) or not math.isfinite(min_y):
+        min_x = min_y = 0.0
+        max_x = max_y = hex_size * 2.0
+
+    pad = max(0.0, float(padding))
+    origin_x = min_x - pad
+    origin_y = min_y - pad
+    img_w = max(1, math.ceil(max_x - min_x + 2.0 * pad))
+    img_h = max(1, math.ceil(max_y - min_y + 2.0 * pad))
+
+    image = QImage(img_w, img_h, QImage.Format.Format_ARGB32)
+    if transparent_background:
+        image.fill(Qt.GlobalColor.transparent)
+    else:
+        bg = (
+            QColor(background_color)
+            if background_color is not None and background_color.isValid()
+            else QColor(30, 32, 38, 255)
+        )
+        bg.setAlpha(255)
+        image.fill(bg)
+
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    for _, layer in ordered_layers:
+        if not layer.visible or layer.opacity <= 0.0:
+            continue
+        painter.save()
+        painter.setOpacity(layer.opacity)
+        for (q, r), tile in get_layer_render_order(
+            layer, hex_size, iso_y_scale, orientation
+        ):
+            cx, cy = hex_to_pixel(q, r, hex_size, iso_y_scale, orientation)
+            pixmap = _resolve_tile_pixmap_from_catalog(tile, catalog, pixmap_cache)
+            sprite_size = (
+                (pixmap.width(), pixmap.height())
+                if pixmap is not None and not pixmap.isNull()
+                else None
+            )
+            rx, ry, rw, rh = compute_tile_world_rect(
+                cx, cy, hex_size, tile, sprite_size
+            )
+            target_rect = QRectF(rx - origin_x, ry - origin_y, rw, rh)
+            if pixmap is not None and not pixmap.isNull():
+                painter.drawPixmap(target_rect, pixmap, QRectF(pixmap.rect()))
+            else:
+                painter.setPen(QPen(QColor(255, 255, 255, 110), 1.0))
+                painter.setBrush(_fallback_color_for_tile(tile))
+                painter.drawRoundedRect(target_rect, 4.0, 4.0)
+        painter.restore()
+
+    if include_grid:
+        painter.save()
+        painter.setPen(QPen(QColor(220, 225, 235, 120), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for r in range(map_data.height):
+            for q in range(map_data.width):
+                corners = hex_corners(q, r, hex_size, iso_y_scale, orientation)
+                polygon = QPolygonF(
+                    [QPointF(vx - origin_x, vy - origin_y) for vx, vy in corners]
+                )
+                painter.drawPolygon(polygon)
+        painter.restore()
+
+    painter.end()
+    return image
+
+
+def export_map_to_png(
+    map_data: HexMap,
+    path: str | Path,
+    *,
+    catalog: AssetCatalog | None = None,
+    transparent_background: bool = True,
+    background_color: QColor | None = None,
+    include_grid: bool = False,
+    padding: float = 8.0,
+) -> Path:
+    """Renderiza e salva o mapa completo em um arquivo PNG."""
+    image = render_map_to_image(
+        map_data,
+        catalog=catalog,
+        transparent_background=transparent_background,
+        background_color=background_color,
+        include_grid=include_grid,
+        padding=padding,
+    )
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not image.save(str(target), "PNG"):
+        raise OSError(f"Falha ao salvar imagem PNG em {target}.")
+    return target
 
 
 class HexMapCanvas(QWidget):
